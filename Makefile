@@ -1,5 +1,5 @@
 CC      = gcc
-CFLAGS  = -std=c11 -Wall -Wextra -Iinclude
+CFLAGS  = -std=c11 -Wall -Wextra -Werror -Iinclude
 LDLIBS  = -lm
 SRCS    = test/main.c $(wildcard source/*.c)
 HDRS    = $(wildcard include/*.h)
@@ -24,3 +24,6 @@ clean:
 	-$(CLEAN)
 
 .PHONY: all run clean
+.PHONY: verify
+verify: $(TARGET)
+	./$(TARGET) --verify

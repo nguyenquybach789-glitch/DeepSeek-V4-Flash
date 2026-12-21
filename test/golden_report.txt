@@ -1,0 +1,6 @@
+Layer 00 attn.hc_pre.y  bf16/bf16 N=1048576 MAE=0 MaxAE=0 n_diff=0 exact=100.0000% out=0 (0.000000%) RMSE/RMS=0 nonfin=0 PASS BIT-EXACT
+Layer 01 attn.hc_pre.y  bf16/bf16 N=1048576 MAE=0 MaxAE=0 n_diff=0 exact=100.0000% out=0 (0.000000%) RMSE/RMS=0 nonfin=0 PASS BIT-EXACT
+Layer 02 attn.hc_pre.y  bf16/bf16 N=1048576 MAE=0 MaxAE=0 n_diff=0 exact=100.0000% out=0 (0.000000%) RMSE/RMS=0 nonfin=0 PASS BIT-EXACT
+Layer 03 attn.hc_pre.y  bf16/bf16 N=1048576 MAE=0 MaxAE=0 n_diff=0 exact=100.0000% out=0 (0.000000%) RMSE/RMS=0 nonfin=0 PASS BIT-EXACT
+Layer 04 attn.hc_pre.y  bf16/bf16 N=1048576 MAE=0 MaxAE=0 n_diff=0 exact=100.0000% out=0 (0.000000%) RMSE/RMS=0 nonfin=0 PASS BIT-EXACT
+PASS 5/5 layers
