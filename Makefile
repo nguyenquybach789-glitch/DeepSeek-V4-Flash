@@ -1,29 +1,36 @@
-CC      = gcc
-CFLAGS  = -std=c11 -Wall -Wextra -Werror -Iinclude
-LDLIBS  = -lm
-SRCS    = test/main.c $(wildcard source/*.c)
-HDRS    = $(wildcard include/*.h)
-TARGET  = test/app.exe
+CC = gcc
+CFLAGS ?= -O2 -Wall -Wextra
+CPPFLAGS += -Iinclude
+LDLIBS += -lm
 
-# make khong co sh (cmd.exe thuan) thi dung del, con lai dung rm
-ifneq ($(and $(filter Windows_NT,$(OS)),$(findstring cmd,$(SHELL))),)
-  CLEAN = del /Q /F $(subst /,\,$(TARGET)) 2>nul
-else
-  CLEAN = rm -f $(TARGET)
+ifeq ($(OS),Windows_NT)
+EXE := .exe
 endif
+APP := test/app$(EXE)
+SOURCES := $(wildcard source/*.c)
+HEADERS := $(wildcard include/*.h)
 
-all: $(TARGET)
+.PHONY: all run verify clean help
+all: $(APP)
 
-$(TARGET): $(SRCS) $(HDRS)
-	$(CC) $(CFLAGS) $(SRCS) $(LDLIBS) -o $@
+$(APP): test/main.c $(SOURCES) $(HEADERS) Makefile
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 test/main.c $(SOURCES) $(LDFLAGS) $(LDLIBS) -o $@
 
-run: $(TARGET)
-	./$(TARGET)
+run: all
+	./$(APP)
+
+verify: all
+	./$(APP) --verify
 
 clean:
-	-$(CLEAN)
+ifeq ($(OS),Windows_NT)
+	if exist test\app.exe del /Q test\app.exe
+else
+	rm -f test/app
+endif
 
-.PHONY: all run clean
-.PHONY: verify
-verify: $(TARGET)
-	./$(TARGET) --verify
+help:
+	@echo all     Build the application
+	@echo run     Process layer 00 and write data/out_y.txt
+	@echo verify  Compare all five layers against local golden files
+	@echo clean   Remove compiled binary

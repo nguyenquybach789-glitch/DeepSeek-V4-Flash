@@ -1,3 +1,6 @@
 *.exe
-data/out_y.txt
-data/layer */
+/test/app
+/data/out_y.txt
+/.local-docs/
+/.vscode/
+/verify.txt
