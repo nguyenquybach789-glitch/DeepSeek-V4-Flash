@@ -2,140 +2,107 @@
 #include <stdlib.h>
 #include <string.h>
 
-static void dma_read_fp32(float *dst, const float *src, size_t count, Unit *st)
+static size_t min_size(size_t a, size_t b)
 {
-    memcpy(dst, src, count * sizeof(float));
-    st->read_calls += 1;
-    st->bytes_read += count * sizeof(float);
-    st->a_calls += 1;
-    st->a_bytes += count * sizeof(float);
+    return a < b ? a : b;
 }
 
-static void dma_read_bf16(bf16 *dst, const bf16 *src, size_t count, Unit *st)
+// Một lần Load A giữ đủ hệ số của nhóm token cho mọi tile K và D.
+static void load_a(const A_format *input, size_t t0, size_t ts,
+                   float a[][N_HC], Unit *st)
 {
-    memcpy(dst, src, count * sizeof(bf16));
-    st->read_calls += 1;
-    st->bytes_read += count * sizeof(bf16);
-    st->rab_read += count * sizeof(bf16);
+    size_t bytes = ts * sizeof(a[0]);
+    memcpy(a, &input->A_l[t0], bytes);
+    st->read_calls++;
+    st->bytes_read += bytes;
 }
 
-static void dma_write_bf16(bf16 *dst, const bf16 *src, size_t count, Unit *st)
+// Một lần Load X gom các đoạn cột của cùng một tile từ RAB.
+// cfg xác định kích thước buffer, cur xác định phần hợp lệ ở biên.
+static void load_x(const RAB_format *rab, size_t t0, size_t k0, size_t d0,
+                   const TileConfig *cfg, TileConfig cur,
+                   bf16 x[][cfg->Tk][cfg->Td], Unit *st)
 {
-    memcpy(dst, src, count * sizeof(bf16));
-    st->write_calls += 1;
-    st->bytes_write += count * sizeof(bf16);
+    size_t row_bytes = cur.Td * sizeof(bf16);
+    for (size_t t = 0; t < cur.Ts; t++)
+        for (size_t k = 0; k < cur.Tk; k++)
+            memcpy(x[t][k], &rab->i_x[t0 + t][k0 + k][d0], row_bytes);
+
+    st->read_calls++;
+    st->bytes_read += cur.Ts * cur.Tk * row_bytes;
 }
 
-// Khi Tk = N_HC và Td = D_MODEL, tính cả nhóm token trong một lần gọi.
-static void kernel_matmul_block(
-    const bf16 *line_buf,
-    const float *a_buf,
-    bf16 *out_buf,
-    int cur_ts,
-    Unit *st
-)
+// Một lần Compute cập nhật Ts x Td tổng FP32 bằng Tk kênh.
+static void kernel_matmul_tile(const TileConfig *cfg, TileConfig cur, size_t k0,
+                               float a[][N_HC], bf16 x[][cfg->Tk][cfg->Td],
+                               float acc[][cfg->Td], Unit *st)
 {
-    st->compute_calls += 1;
-    for (int i = 0; i < cur_ts; i++) {
-        const float *a = a_buf + i * N_HC;
-        const bf16 *x = line_buf + (size_t)i * N_HC * D_MODEL;
-        bf16 *y = out_buf + (size_t)i * D_MODEL;
+    for (size_t t = 0; t < cur.Ts; t++)
+        for (size_t k = 0; k < cur.Tk; k++)
+            for (size_t d = 0; d < cur.Td; d++)
+                acc[t][d] += a[t][k0 + k] * bf16_to_fp32(x[t][k][d]);
 
-        for (int d = 0; d < D_MODEL; d++) {
-            float sum = 0.0f;
-            for (int k = 0; k < N_HC; k++)
-                sum += a[k] * bf16_to_fp32(x[k * D_MODEL + d]);
-            y[d] = fp32_to_bf16(sum);
-        }
-        st->fp32_ops += 2 * N_HC * D_MODEL;
-        st->cast_ops += (N_HC + 1) * D_MODEL;
+    size_t macs = cur.Ts * cur.Tk * cur.Td;
+    st->compute_calls++;
+    st->fp32_ops += 2 * macs;
+    st->cast_ops += macs;  // X từ BF16 sang FP32
+}
+
+static void write_y(RAB_format *rab, size_t t0, size_t d0,
+                    const TileConfig *cfg, TileConfig cur,
+                    float acc[][cfg->Td], bf16 y[][cfg->Td], Unit *st)
+{
+    for (size_t t = 0; t < cur.Ts; t++) {
+        for (size_t d = 0; d < cur.Td; d++)
+            y[t][d] = fp32_to_bf16(acc[t][d]);
+        memcpy(&rab->i_x_A[t0 + t][d0], y[t], cur.Td * sizeof(bf16));
     }
+    st->write_calls++;
+    st->bytes_write += cur.Ts * cur.Td * sizeof(bf16);
+    st->cast_ops += cur.Ts * cur.Td;  // Y từ FP32 sang BF16
 }
 
-// Tích lũy Tk kênh trên Td cột của một token. Các hàng X cách nhau D_MODEL.
-static void kernel_accum_tile(
-    const bf16 *x_tile,
-    const float *a_tile,
-    float *sum,
-    int cur_tk,
-    int cur_td,
-    Unit *st
-)
+int run_matmul_tiled(const A_format *input, RAB_format *rab,
+                     const TileConfig *cfg, Unit *stats)
 {
-    st->compute_calls += 1;
-    for (int k = 0; k < cur_tk; k++) {
-        const bf16 *x_row = x_tile + k * D_MODEL;
-        for (int d = 0; d < cur_td; d++)
-            sum[d] += a_tile[k] * bf16_to_fp32(x_row[d]);
-    }
-    st->fp32_ops += 2 * cur_tk * cur_td;
-    st->cast_ops += cur_tk * cur_td;
-}
-
-int run_matmul_tiled(
-    const A_format *input,
-    RAB_format *rab,
-    const TileConfig *cfg,
-    Unit *stats
-)
-{
-    memset(stats, 0, sizeof(*stats));
-    int ts = cfg->Ts, tk = cfg->Tk, td = cfg->Td;
-    if (ts < 1 || ts > N_TOKEN || tk < 1 || tk > N_HC || td < 1 || td > D_MODEL)
+    *stats = (Unit){0};
+    size_t ts = cfg->Ts, tk = cfg->Tk, td = cfg->Td;
+    if (ts == 0 || ts > N_TOKEN || tk == 0 || tk > N_HC || td == 0 || td > D_MODEL)
         return 1;
 
-    int full_block = (tk == N_HC && td == D_MODEL);
-    size_t blk_elems = (size_t)ts * D_MODEL;
-    bf16 *line_buf = malloc(blk_elems * N_HC * sizeof(bf16));
-    bf16 *out_buf = malloc(blk_elems * sizeof(bf16));
-    float *a_buf = malloc((size_t)ts * N_HC * sizeof(float));
-    float *sum = full_block ? NULL : malloc(td * sizeof(float));
-    int failed = !line_buf || !out_buf || !a_buf || (!full_block && !sum);
+    // Mỗi con trỏ trỏ đến một hàng của buffer. Cấp phát đủ ts hàng trên heap.
+    float (*a)[N_HC] = malloc(ts * sizeof(*a));
+    bf16 (*x)[tk][td] = malloc(ts * sizeof(*x));
+    float (*acc)[td] = malloc(ts * sizeof(*acc));
+    bf16 (*y)[td] = malloc(ts * sizeof(*y));
+    int failed = !a || !x || !acc || !y;
     if (failed) goto done;
+    stats->sram_bytes = ts * (sizeof(*a) + sizeof(*x) + sizeof(*acc) + sizeof(*y));
 
-    stats->sram_bytes = blk_elems * (N_HC + 1) * sizeof(bf16)
-                      + (ts * N_HC + (full_block ? 0 : td)) * sizeof(float);
+    TileConfig cur;
+    for (size_t t0 = 0; t0 < N_TOKEN; t0 += ts) {
+        cur.Ts = min_size(ts, N_TOKEN - t0);
+        load_a(input, t0, cur.Ts, a, stats);
 
-    for (int t0 = 0; t0 < N_TOKEN; t0 += ts) {
-        int cur_ts = (t0 + ts <= N_TOKEN) ? ts : N_TOKEN - t0;
+        for (size_t d0 = 0; d0 < D_MODEL; d0 += td) {
+            cur.Td = min_size(td, D_MODEL - d0);
+            memset(acc, 0, cur.Ts * sizeof(*acc));
 
-        // Mỗi token có hệ số riêng. Đọc A và X một lần cho cả nhóm Ts.
-        dma_read_fp32(a_buf, input->A_l[t0], cur_ts * N_HC, stats);
-        dma_read_bf16(line_buf, rab->i_x[t0][0], (size_t)cur_ts * N_HC * D_MODEL, stats);
-
-        if (full_block) {
-            kernel_matmul_block(line_buf, a_buf, out_buf, cur_ts, stats);
-        } else {
-            for (int i = 0; i < cur_ts; i++) {
-                const float *a = a_buf + i * N_HC;
-                const bf16 *x = line_buf + (size_t)i * N_HC * D_MODEL;
-                bf16 *y = out_buf + (size_t)i * D_MODEL;
-
-                for (int d0 = 0; d0 < D_MODEL; d0 += td) {
-                    int cur_td = (d0 + td <= D_MODEL) ? td : D_MODEL - d0;
-                    memset(sum, 0, cur_td * sizeof(float));
-
-                    for (int k0 = 0; k0 < N_HC; k0 += tk) {
-                        int cur_tk = (k0 + tk <= N_HC) ? tk : N_HC - k0;
-                        const bf16 *x_tile = x + k0 * D_MODEL + d0;
-                        kernel_accum_tile(x_tile, a + k0, sum, cur_tk, cur_td, stats);
-                    }
-
-                    // Chỉ làm tròn khi đã cộng đủ các kênh.
-                    for (int d = 0; d < cur_td; d++)
-                        y[d0 + d] = fp32_to_bf16(sum[d]);
-                    stats->cast_ops += cur_td;
-                }
+            for (size_t k0 = 0; k0 < N_HC; k0 += tk) {
+                cur.Tk = min_size(tk, N_HC - k0);
+                load_x(rab, t0, k0, d0, cfg, cur, x, stats);
+                kernel_matmul_tile(cfg, cur, k0, a, x, acc, stats);
             }
-        }
 
-        dma_write_bf16(rab->i_x_A[t0], out_buf, (size_t)cur_ts * D_MODEL, stats);
+            // Chỉ làm tròn một lần sau khi đã cộng đủ N_HC kênh.
+            write_y(rab, t0, d0, cfg, cur, acc, y, stats);
+        }
     }
 
 done:
-    free(line_buf);
-    free(out_buf);
-    free(a_buf);
-    free(sum);
+    free(a);
+    free(x);
+    free(acc);
+    free(y);
     return failed;
 }
