@@ -5,15 +5,15 @@
 #include "data_type.h"
 #include "config.h"
 
-/* Bộ nhớ toàn cục: toàn bộ đầu vào đọc từ file */
+/* Hệ số FP32 được cấp sẵn từ file cho từng token. */
 typedef struct {
-    bf16  i_x[N_TOKEN][N_HC][D_MODEL];   /* X, bf16 */
-    float A[N_TOKEN][N_HC];              /* A, fp32 */
-} DDR4_format;
+    float A_l[N_TOKEN][N_HC];
+} A_format;
 
-/* Bộ nhớ đệm RAB: lưu kết quả Y */
+/* Matmul đọc X từ RAB và ghi Y vào vùng i_x_A cho RMSNorm. */
 typedef struct {
-    bf16 o_y[RAB_TOKENS][D_MODEL];
+    bf16 i_x[N_TOKEN][N_HC][D_MODEL];
+    bf16 i_x_A[N_TOKEN][D_MODEL];
 } RAB_format;
 
 /* Thanh ghi cục bộ: A, X và Y = A * X của một token */

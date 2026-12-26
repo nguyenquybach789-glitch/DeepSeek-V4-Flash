@@ -3,9 +3,9 @@
 
 #include "data_structure.h"
 
-/* Thanh ghi -> RAB: ghi y_l vào RAB->o_y[token_id] */
-void store_lc_o_y(
-    registers_format *regs,
+/* Thanh ghi -> RAB: ghi y_l vào RAB->i_x_A[token_id] */
+void store_i_x_A(
+    const registers_format *regs,
     RAB_format *RAB,
     int token_id);
 
